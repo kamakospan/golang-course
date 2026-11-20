@@ -10,16 +10,21 @@ type Status int
 
 // Task lifecycle:
 //
-//	Pending ──Start()──> Processing ──Complete()──> Completed
-//	                          │
-//	                          └────Fail()────────> Failed
+//	Pending ──Enqueue()──> Queued ──Start()──> Processing ──Complete()──> Completed
+//	   ▲                     │                     │
+//	   └─────Unqueue()───────┘                     └────Fail()────────> Failed
 //
+// Pending ──Start()──> Processing is the synchronous path from Checkpoint 1
+// (Manager.Process). Unqueue rolls a submission back when the queue is full.
 // Completed and Failed are final: no transition leaves them.
+//
+// New statuses are added at the end so the old values keep their numbers.
 const (
 	StatusPending Status = iota
 	StatusProcessing
 	StatusCompleted
 	StatusFailed
+	StatusQueued
 )
 
 // String implements fmt.Stringer, so statuses print as words, not numbers.
@@ -34,6 +39,8 @@ func (s Status) String() string {
 		return "completed"
 	case StatusFailed:
 		return "failed"
+	case StatusQueued:
+		return "queued"
 	default:
 		return fmt.Sprintf("Status(%d)", int(s))
 	}
@@ -47,15 +54,36 @@ type Task struct {
 	Status Status
 	Result TextStats // zero value until the task is completed
 	Err    string    // reason, when Status is StatusFailed
+	Worker int       // worker that processed the task; 0 = synchronous Process
 }
 
 // The methods below change the task, so they use pointer receivers:
 // with a value receiver they would change a copy and the stored task
 // would never move to the next status.
 
-// Start moves a pending task to processing.
-func (t *Task) Start() error {
+// Enqueue marks a pending task as accepted by the worker pool.
+func (t *Task) Enqueue() error {
 	if t.Status != StatusPending {
+		return fmt.Errorf("task %d: enqueue from %s: %w", t.ID, t.Status, ErrInvalidTransition)
+	}
+	t.Status = StatusQueued
+	return nil
+}
+
+// Unqueue returns a queued task to pending. It is used when the submission
+// is rolled back (queue full, pool stopped), so the task stays valid.
+func (t *Task) Unqueue() error {
+	if t.Status != StatusQueued {
+		return fmt.Errorf("task %d: unqueue from %s: %w", t.ID, t.Status, ErrInvalidTransition)
+	}
+	t.Status = StatusPending
+	return nil
+}
+
+// Start moves a pending (synchronous path) or queued (worker pool) task
+// to processing.
+func (t *Task) Start() error {
+	if t.Status != StatusPending && t.Status != StatusQueued {
 		return fmt.Errorf("task %d: start from %s: %w", t.ID, t.Status, ErrInvalidTransition)
 	}
 	t.Status = StatusProcessing

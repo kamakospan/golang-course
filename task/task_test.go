@@ -180,6 +180,14 @@ func TestTaskTransitions(t *testing.T) {
 		ok   bool
 	}{
 		{"start pending", StatusPending, (*Task).Start, true},
+		{"start queued", StatusQueued, (*Task).Start, true},
+		{"enqueue pending", StatusPending, (*Task).Enqueue, true},
+		{"enqueue queued", StatusQueued, (*Task).Enqueue, false},
+		{"enqueue processing", StatusProcessing, (*Task).Enqueue, false},
+		{"enqueue completed", StatusCompleted, (*Task).Enqueue, false},
+		{"unqueue queued", StatusQueued, (*Task).Unqueue, true},
+		{"unqueue pending", StatusPending, (*Task).Unqueue, false},
+		{"unqueue processing", StatusProcessing, (*Task).Unqueue, false},
 		{"start processing", StatusProcessing, (*Task).Start, false},
 		{"start completed", StatusCompleted, (*Task).Start, false},
 		{"complete processing", StatusProcessing, func(t *Task) error { return t.Complete(TextStats{}) }, true},

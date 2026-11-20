@@ -14,4 +14,14 @@ var (
 	// ErrInvalidTransition is returned when an operation is not allowed
 	// in the task's current status (for example, processing a completed task).
 	ErrInvalidTransition = errors.New("invalid status transition")
+
+	// ErrQueueFull is returned when the worker pool queue has no free slot.
+	// The task is not accepted and stays pending.
+	ErrQueueFull = errors.New("task queue is full")
+
+	// ErrPoolClosed is returned when a task is submitted after Shutdown.
+	ErrPoolClosed = errors.New("worker pool is shut down")
+
+	// ErrInvalidConfig is returned for a pool with no workers or no queue.
+	ErrInvalidConfig = errors.New("invalid worker pool config")
 )
