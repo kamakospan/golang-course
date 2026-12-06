@@ -1,6 +1,8 @@
 package task
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -82,11 +84,17 @@ func (m *Manager) List() []Task {
 // (the Checkpoint 1 path). A queued task belongs to the worker pool,
 // so it cannot be processed here.
 func (m *Manager) Process(id ID) (Task, error) {
+	return m.ProcessContext(context.Background(), id)
+}
+
+// ProcessContext is Process with a context: if ctx is canceled or times out
+// while the text is analyzed, the task ends Canceled or Failed, never Completed.
+func (m *Manager) ProcessContext(ctx context.Context, id ID) (Task, error) {
 	input, err := m.begin(id, 0)
 	if err != nil {
 		return Task{}, fmt.Errorf("process: %w", err)
 	}
-	return m.finish(id, input)
+	return m.finish(ctx, id, input)
 }
 
 // begin moves the task to Processing and returns its input.
@@ -113,14 +121,33 @@ func (m *Manager) begin(id ID, worker int) (string, error) {
 // finish runs the processor WITHOUT holding the lock (processing can be
 // slow, and other goroutines must still be able to Get/Create meanwhile),
 // then stores the result under the lock.
-func (m *Manager) finish(id ID, input string) (Task, error) {
-	result, procErr := m.processor.Process(input)
+//
+// Outcome:
+//   - processor ok and ctx still alive      -> Completed
+//   - ctx deadline exceeded (task timeout)  -> Failed ("processing timed out: ...")
+//   - ctx canceled (forced shutdown)        -> Canceled
+//   - any other processor error             -> Failed
+func (m *Manager) finish(ctx context.Context, id ID, input string) (Task, error) {
+	result, procErr := m.processor.Process(ctx, input)
+	if procErr == nil && ctx.Err() != nil {
+		// The processor ignored the context and finished after the deadline.
+		// The result came too late: do not report it as a success.
+		procErr = ctx.Err()
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	t := m.tasks[id] // exists: tasks are never deleted
-	if procErr != nil {
+	t := m.tasks[id] // exists: a task that reached begin() is never removed
+	switch {
+	case errors.Is(procErr, context.DeadlineExceeded):
+		procErr = fmt.Errorf("processing timed out: %w", procErr)
 		_ = t.Fail(procErr) // cannot fail: only begin() moves a task to Processing, and only once
+		return *t, fmt.Errorf("process task %d: %w", id, procErr)
+	case errors.Is(procErr, context.Canceled):
+		_ = t.Cancel(procErr)
+		return *t, fmt.Errorf("process task %d: %w", id, procErr)
+	case procErr != nil:
+		_ = t.Fail(procErr)
 		return *t, fmt.Errorf("process task %d: %w", id, procErr)
 	}
 	if err := t.Complete(result); err != nil {
@@ -145,4 +172,25 @@ func (m *Manager) unqueue(id ID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	_ = m.tasks[id].Unqueue() // cannot fail: the caller just enqueued it and still owns the submission
+}
+
+// cancelQueued moves a queued task that will never be processed (the pool
+// was forced to stop) to Canceled, so it does not stay "queued" forever.
+func (m *Manager) cancelQueued(id ID, reason error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t, ok := m.tasks[id]; ok {
+		_ = t.Cancel(reason)
+	}
+}
+
+// remove deletes a task that was created but never accepted by the pool
+// (queue full or pool closed). Only Pool.Add uses it, so a rejected HTTP
+// request does not leave an orphan "pending" task behind.
+func (m *Manager) remove(id ID) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t, ok := m.tasks[id]; ok && t.Status == StatusPending {
+		delete(m.tasks, id)
+	}
 }

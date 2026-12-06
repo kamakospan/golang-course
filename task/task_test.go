@@ -1,6 +1,7 @@
 package task
 
 import (
+	"context"
 	"errors"
 	"testing"
 )
@@ -269,7 +270,7 @@ func TestGet_ReturnsCopy(t *testing.T) {
 type failingProcessor struct{}
 
 func (failingProcessor) Validate(string) error { return nil }
-func (failingProcessor) Process(string) (TextStats, error) {
+func (failingProcessor) Process(context.Context, string) (TextStats, error) {
 	return TextStats{}, errors.New("analyzer crashed")
 }
 

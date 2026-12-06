@@ -1,6 +1,7 @@
 package task
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"unicode"
@@ -11,9 +12,13 @@ import (
 // turns it into a result. Manager depends on this interface, not on a
 // concrete type, so another processor (or a fake one in tests) can be
 // plugged in without changing the Manager.
+//
+// Checkpoint 3: Process receives a context. A Processor must return
+// ctx.Err() soon after ctx is canceled or its deadline passes; this is how
+// task timeouts and forced shutdown stop work that is already running.
 type Processor interface {
 	Validate(input string) error
-	Process(input string) (TextStats, error)
+	Process(ctx context.Context, input string) (TextStats, error)
 }
 
 // TextStats is the result of analyzing a text.
@@ -52,8 +57,17 @@ func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) 
 // isSentenceEnd reports whether r ends a sentence.
 func isSentenceEnd(r rune) bool { return r == '.' || r == '!' || r == '?' }
 
-// Process analyzes the text.
-func (a TextAnalyzer) Process(input string) (TextStats, error) {
+// checkEvery is how often (in runes) the analyzer looks at the context
+// inside its loop. Checking on every rune would be wasteful, never checking
+// would make a huge text impossible to cancel.
+const checkEvery = 4096
+
+// Process analyzes the text. It stops early with ctx.Err() if the context
+// is canceled or times out.
+func (a TextAnalyzer) Process(ctx context.Context, input string) (TextStats, error) {
+	if err := ctx.Err(); err != nil { // already canceled: do no work at all
+		return TextStats{}, err
+	}
 	if err := a.Validate(input); err != nil {
 		return TextStats{}, err
 	}
@@ -66,7 +80,14 @@ func (a TextAnalyzer) Process(input string) (TextStats, error) {
 	}
 
 	prevEnd := false
+	n := 0
 	for _, r := range input { // range over a string yields runes, not bytes
+		n++
+		if n%checkEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return TextStats{}, err
+			}
+		}
 		if unicode.IsLetter(r) {
 			stats.Letters++
 		}

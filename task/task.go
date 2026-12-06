@@ -13,10 +13,15 @@ type Status int
 //	Pending ──Enqueue()──> Queued ──Start()──> Processing ──Complete()──> Completed
 //	   ▲                     │                     │
 //	   └─────Unqueue()───────┘                     └────Fail()────────> Failed
+//	                         │                     │
+//	                         └──────Cancel()───────┴──────────────────> Canceled
 //
 // Pending ──Start()──> Processing is the synchronous path from Checkpoint 1
 // (Manager.Process). Unqueue rolls a submission back when the queue is full.
-// Completed and Failed are final: no transition leaves them.
+// Completed, Failed and Canceled are final: no transition leaves them.
+// Checkpoint 3: a task whose processing was canceled (forced shutdown) is
+// Canceled; a task whose processing timed out is Failed. Neither is ever
+// marked Completed.
 //
 // New statuses are added at the end so the old values keep their numbers.
 const (
@@ -25,6 +30,7 @@ const (
 	StatusCompleted
 	StatusFailed
 	StatusQueued
+	StatusCanceled
 )
 
 // String implements fmt.Stringer, so statuses print as words, not numbers.
@@ -41,6 +47,8 @@ func (s Status) String() string {
 		return "failed"
 	case StatusQueued:
 		return "queued"
+	case StatusCanceled:
+		return "canceled"
 	default:
 		return fmt.Sprintf("Status(%d)", int(s))
 	}
@@ -107,5 +115,18 @@ func (t *Task) Fail(reason error) error {
 	}
 	t.Err = reason.Error()
 	t.Status = StatusFailed
+	return nil
+}
+
+// Cancel records why the task was canceled and moves a queued or processing
+// task to canceled. It is used when the pool is forced to stop (shutdown
+// deadline expired): the task did not finish, so it must not look completed
+// and must not stay stuck in queued/processing either.
+func (t *Task) Cancel(reason error) error {
+	if t.Status != StatusQueued && t.Status != StatusProcessing {
+		return fmt.Errorf("task %d: cancel from %s: %w", t.ID, t.Status, ErrInvalidTransition)
+	}
+	t.Err = reason.Error()
+	t.Status = StatusCanceled
 	return nil
 }

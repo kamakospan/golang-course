@@ -1,6 +1,7 @@
 package task
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -27,7 +28,7 @@ func newGate() *gateProcessor {
 
 func (g *gateProcessor) Validate(input string) error { return TextAnalyzer{}.Validate(input) }
 
-func (g *gateProcessor) Process(input string) (TextStats, error) {
+func (g *gateProcessor) Process(ctx context.Context, input string) (TextStats, error) {
 	n := g.running.Add(1)
 	for { // remember the maximum without a lock: retry if another goroutine changed it
 		old := g.maxSeen.Load()
@@ -36,9 +37,13 @@ func (g *gateProcessor) Process(input string) (TextStats, error) {
 		}
 	}
 	g.started <- input
-	<-g.release
-	g.running.Add(-1)
-	return TextAnalyzer{}.Process(input)
+	defer g.running.Add(-1)
+	select {
+	case <-g.release:
+	case <-ctx.Done(): // timeout or forced shutdown: give up like a real processor
+		return TextStats{}, ctx.Err()
+	}
+	return TextAnalyzer{}.Process(ctx, input)
 }
 
 // waitStarted waits until n tasks have entered Process. The timeout is only
@@ -59,7 +64,7 @@ func shutdownWithin(t *testing.T, p *Pool) {
 	t.Helper()
 	done := make(chan struct{})
 	go func() {
-		p.Shutdown()
+		_ = p.Shutdown(context.Background())
 		close(done)
 	}()
 	select {
@@ -260,7 +265,7 @@ func TestSubmit_InvalidAndDuplicate(t *testing.T) {
 
 	// Completed task cannot be submitted again (new pool, old one is closed).
 	p2, _ := NewPool(m, 2, 5)
-	defer p2.Shutdown()
+	defer p2.Shutdown(context.Background())
 	if err := p2.Submit(id); !errors.Is(err, ErrInvalidTransition) {
 		t.Errorf("Submit of completed task error = %v, want ErrInvalidTransition", err)
 	}
@@ -407,7 +412,7 @@ func TestShutdown_DrainsQueueAndRejectsNew(t *testing.T) {
 
 	shutdownDone := make(chan struct{})
 	go func() {
-		p.Shutdown()
+		_ = p.Shutdown(context.Background())
 		close(shutdownDone)
 	}()
 
@@ -480,7 +485,7 @@ func TestSubmitAndShutdown_Concurrently(t *testing.T) {
 			}
 		}()
 	}
-	p.Shutdown()
+	_ = p.Shutdown(context.Background())
 	wg.Wait()
 
 	var completed, pending int32

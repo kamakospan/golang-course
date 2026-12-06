@@ -1,87 +1,123 @@
-// Command golang-sis is a small in-memory text-analysis task processor
-// (SIS project, Checkpoint 2: concurrent processing with a worker pool).
+// Command golang-sis is an in-memory text-analysis task processor with an
+// HTTP API (SIS project, Checkpoint 3).
+//
+// Startup:  Manager -> worker Pool -> HTTP server.
+// Shutdown (Ctrl+C / SIGTERM), all under ONE deadline (-shutdown-timeout):
+//  1. http.Server.Shutdown: stop accepting connections, finish in-flight requests;
+//  2. Pool.Shutdown: reject new submissions, finish accepted tasks, stop workers.
+//
+// If the deadline expires, the remaining tasks are canceled and the timeout
+// is reported; the program still exits.
 package main
 
 import (
+	"context"
 	"errors"
-	"fmt"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
+	"golang-sis/httpapi"
 	"golang-sis/task"
 )
 
-const (
-	numWorkers    = 3 // worker goroutines
-	queueCapacity = 5 // tasks that can wait in the queue
-)
-
 func main() {
+	addr := flag.String("addr", ":8080", "HTTP listen address")
+	workers := flag.Int("workers", 3, "number of worker goroutines")
+	queue := flag.Int("queue", 10, "task queue capacity")
+	taskTimeout := flag.Duration("task-timeout", 5*time.Second, "max processing time per task (0 = no limit)")
+	shutdownTimeout := flag.Duration("shutdown-timeout", 10*time.Second, "max time to wait during shutdown")
+	flag.Parse()
+
+	if err := run(*addr, task.Config{Workers: *workers, QueueCapacity: *queue, TaskTimeout: *taskTimeout}, *shutdownTimeout); err != nil {
+		log.Printf("error: %v", err)
+		os.Exit(1)
+	}
+}
+
+func run(addr string, cfg task.Config, shutdownTimeout time.Duration) error {
 	m := task.NewManager(task.TextAnalyzer{})
-
-	pool, err := task.NewPool(m, numWorkers, queueCapacity)
+	pool, err := task.NewPoolConfig(m, cfg)
 	if err != nil {
-		fmt.Println("start pool:", err)
-		return
-	}
-	fmt.Printf("worker pool started: %d workers, queue capacity %d\n", pool.Workers(), pool.Capacity())
-
-	inputs := []string{
-		"Hello Go world",
-		"Go is fast. Go is simple! Is Go fun?",
-		"Привет, мир! Қазақстан — Go.",
-		"Channels connect goroutines. Mutexes protect memory.",
-		"Don't communicate by sharing memory; share memory by communicating.",
-		"   ", // invalid: whitespace only
-		"!!!", // invalid: no letters or digits
+		return err
 	}
 
-	fmt.Println("\n== Create and submit tasks ==")
-	for _, in := range inputs {
-		t, err := m.Create(in)
-		if err != nil {
-			fmt.Printf("rejected %q: %v\n", in, err)
-			continue
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           logRequests(httpapi.New(m, pool).Handler()),
+		ReadHeaderTimeout: 5 * time.Second, // a client cannot hold a connection open forever
+	}
+
+	// ctx is canceled on Ctrl+C (SIGINT) or SIGTERM (e.g. docker stop).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		log.Printf("listening on %s (workers=%d queue=%d task-timeout=%v)",
+			addr, cfg.Workers, cfg.QueueCapacity, cfg.TaskTimeout)
+		// ListenAndServe returns ErrServerClosed after Shutdown: that is normal.
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
 		}
-		// Submit returns right away; a worker processes the task later.
-		switch err := pool.Submit(t.ID); {
-		case err == nil:
-			fmt.Printf("task %d submitted: %q\n", t.ID, t.Input)
-		case errors.Is(err, task.ErrQueueFull):
-			fmt.Printf("task %d not submitted, queue is full (stays pending)\n", t.ID)
-		default:
-			fmt.Printf("task %d: %v\n", t.ID, err)
-		}
-	}
+		close(serverErr)
+	}()
 
-	// Tasks can be read while workers are still processing others.
-	fmt.Println("\n== Status right after submitting (workers may still be busy) ==")
-	for _, t := range m.List() {
-		fmt.Printf("task %d: %s\n", t.ID, t.Status)
+	select {
+	case <-ctx.Done():
+		log.Print("shutdown signal received")
+	case err := <-serverErr:
+		// Could not start (e.g. port busy): stop the workers and exit.
+		_ = pool.Shutdown(context.Background())
+		return err
 	}
+	stop() // a second Ctrl+C now kills the program immediately
 
-	if err := pool.Submit(1); errors.Is(err, task.ErrInvalidTransition) {
-		fmt.Println("\nsubmit again ->", err)
-	}
+	return shutdown(srv, pool, shutdownTimeout)
+}
 
-	// Stop accepting new tasks, finish the queued ones, wait for the workers.
-	pool.Shutdown()
+// shutdown stops the HTTP server first (no new requests can reach the pool),
+// then the pool, both within one deadline.
+func shutdown(srv *http.Server, pool *task.Pool, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 
-	fmt.Println("\n== Results after shutdown ==")
-	for _, t := range m.List() {
-		if t.Status != task.StatusCompleted {
-			fmt.Printf("task %d (%s)\n", t.ID, t.Status)
-			continue
-		}
-		r := t.Result
-		fmt.Printf("task %d (%s by worker %d): words=%d runes=%d bytes=%d letters=%d sentences=%d top=%q x%d\n",
-			t.ID, t.Status, t.Worker, r.Words, r.Runes, r.Bytes, r.Letters, r.Sentences, r.TopWord, r.TopWordCount)
+	var errs []error
+	if err := srv.Shutdown(ctx); err != nil {
+		errs = append(errs, err)
 	}
+	log.Print("http server stopped, waiting for workers")
+	if err := pool.Shutdown(ctx); err != nil {
+		errs = append(errs, err) // deadline expired: unfinished tasks were canceled
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	log.Print("all accepted tasks finished, workers stopped, bye")
+	return nil
+}
 
-	fmt.Println("\n== After shutdown ==")
-	late, _ := m.Create("submitted too late")
-	if err := pool.Submit(late.ID); errors.Is(err, task.ErrPoolClosed) {
-		fmt.Println(err)
-	}
-	if _, err := m.Get(42); errors.Is(err, task.ErrTaskNotFound) {
-		fmt.Println(err)
-	}
+// logRequests is a small middleware: it logs method, path, status and time.
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		log.Printf("%s %s -> %d (%v)", r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Microsecond))
+	})
+}
+
+// statusRecorder remembers the status code a handler wrote.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
 }
