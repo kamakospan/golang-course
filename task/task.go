@@ -2,28 +2,13 @@ package task
 
 import "fmt"
 
-// ID uniquely identifies a task inside a Manager.
 type ID int
 
-// Status is the current lifecycle stage of a task.
 type Status int
 
-// Task lifecycle:
-//
-//	Pending ──Enqueue()──> Queued ──Start()──> Processing ──Complete()──> Completed
-//	   ▲                     │                     │
-//	   └─────Unqueue()───────┘                     └────Fail()────────> Failed
-//	                         │                     │
-//	                         └──────Cancel()───────┴──────────────────> Canceled
-//
-// Pending ──Start()──> Processing is the synchronous path from Checkpoint 1
-// (Manager.Process). Unqueue rolls a submission back when the queue is full.
-// Completed, Failed and Canceled are final: no transition leaves them.
-// Checkpoint 3: a task whose processing was canceled (forced shutdown) is
-// Canceled; a task whose processing timed out is Failed. Neither is ever
-// marked Completed.
-//
-// New statuses are added at the end so the old values keep their numbers.
+// pending -> queued -> processing -> completed / failed / canceled
+// completed, failed, canceled = final
+// new statuses go at the end so old numbers don't change
 const (
 	StatusPending Status = iota
 	StatusProcessing
@@ -33,8 +18,7 @@ const (
 	StatusCanceled
 )
 
-// String implements fmt.Stringer, so statuses print as words, not numbers.
-// Value receiver: Status is a small int and the method only reads it.
+// so statuses print as words
 func (s Status) String() string {
 	switch s {
 	case StatusPending:
@@ -54,22 +38,17 @@ func (s Status) String() string {
 	}
 }
 
-// Task is one unit of work: the input text, its lifecycle status,
-// and the statistics produced by processing it.
 type Task struct {
 	ID     ID
 	Input  string
 	Status Status
-	Result TextStats // zero value until the task is completed
-	Err    string    // reason, when Status is StatusFailed
-	Worker int       // worker that processed the task; 0 = synchronous Process
+	Result TextStats
+	Err    string // why failed / canceled
+	Worker int    // 0 = sync
 }
 
-// The methods below change the task, so they use pointer receivers:
-// with a value receiver they would change a copy and the stored task
-// would never move to the next status.
+// pointer receivers below, otherwise we'd change a copy
 
-// Enqueue marks a pending task as accepted by the worker pool.
 func (t *Task) Enqueue() error {
 	if t.Status != StatusPending {
 		return fmt.Errorf("task %d: enqueue from %s: %w", t.ID, t.Status, ErrInvalidTransition)
@@ -78,8 +57,6 @@ func (t *Task) Enqueue() error {
 	return nil
 }
 
-// Unqueue returns a queued task to pending. It is used when the submission
-// is rolled back (queue full, pool stopped), so the task stays valid.
 func (t *Task) Unqueue() error {
 	if t.Status != StatusQueued {
 		return fmt.Errorf("task %d: unqueue from %s: %w", t.ID, t.Status, ErrInvalidTransition)
@@ -88,8 +65,6 @@ func (t *Task) Unqueue() error {
 	return nil
 }
 
-// Start moves a pending (synchronous path) or queued (worker pool) task
-// to processing.
 func (t *Task) Start() error {
 	if t.Status != StatusPending && t.Status != StatusQueued {
 		return fmt.Errorf("task %d: start from %s: %w", t.ID, t.Status, ErrInvalidTransition)
@@ -98,7 +73,6 @@ func (t *Task) Start() error {
 	return nil
 }
 
-// Complete stores the result and moves a processing task to completed.
 func (t *Task) Complete(r TextStats) error {
 	if t.Status != StatusProcessing {
 		return fmt.Errorf("task %d: complete from %s: %w", t.ID, t.Status, ErrInvalidTransition)
@@ -108,7 +82,6 @@ func (t *Task) Complete(r TextStats) error {
 	return nil
 }
 
-// Fail records why processing failed and moves a processing task to failed.
 func (t *Task) Fail(reason error) error {
 	if t.Status != StatusProcessing {
 		return fmt.Errorf("task %d: fail from %s: %w", t.ID, t.Status, ErrInvalidTransition)
@@ -118,10 +91,7 @@ func (t *Task) Fail(reason error) error {
 	return nil
 }
 
-// Cancel records why the task was canceled and moves a queued or processing
-// task to canceled. It is used when the pool is forced to stop (shutdown
-// deadline expired): the task did not finish, so it must not look completed
-// and must not stay stuck in queued/processing either.
+// only from queued or processing
 func (t *Task) Cancel(reason error) error {
 	if t.Status != StatusQueued && t.Status != StatusProcessing {
 		return fmt.Errorf("task %d: cancel from %s: %w", t.ID, t.Status, ErrInvalidTransition)

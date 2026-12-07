@@ -1,8 +1,5 @@
-// Package httpapi exposes the task processor over HTTP with net/http.
-//
-// Every handler only talks to the worker pool and the Manager, which are
-// already safe for concurrent use, so the server can handle many requests
-// at once (net/http runs each request in its own goroutine).
+// http layer. each request runs in its own goroutine,
+// manager + pool are already safe for that
 package httpapi
 
 import (
@@ -16,26 +13,18 @@ import (
 	"golang-sis/task"
 )
 
-// maxBodyBytes limits the request body so a huge upload cannot exhaust memory.
 const maxBodyBytes = 1 << 20 // 1 MiB
 
-// Server holds what the handlers need. It has no state of its own.
 type Server struct {
 	m    *task.Manager
 	pool *task.Pool
 }
 
-// New returns a Server for the given Manager and Pool.
 func New(m *task.Manager, pool *task.Pool) *Server {
 	return &Server{m: m, pool: pool}
 }
 
-// Handler returns the HTTP routes. Method + path patterns (Go 1.22+) make
-// the mux answer 405 Method Not Allowed for a wrong method by itself.
-//
-//	POST /tasks       create a task and submit it to the worker pool (202)
-//	GET  /tasks/{id}  current state and result of one task
-//	GET  /tasks       all tasks
+// method in pattern (go 1.22) -> mux gives 405 for wrong method by itself
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /tasks", s.createTask)
@@ -44,12 +33,10 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// createRequest is the JSON body of POST /tasks.
 type createRequest struct {
-	Text *string `json:"text"` // pointer: tells "field missing" apart from ""
+	Text *string `json:"text"` // pointer: nil = field missing, "" = empty text
 }
 
-// statsJSON is the result of a completed task.
 type statsJSON struct {
 	Words        int    `json:"words"`
 	Characters   int    `json:"characters"`
@@ -60,13 +47,12 @@ type statsJSON struct {
 	TopWordCount int    `json:"top_word_count"`
 }
 
-// taskJSON is how a task is shown to clients.
 type taskJSON struct {
 	ID     task.ID    `json:"id"`
 	Status string     `json:"status"`
 	Text   string     `json:"text,omitempty"`
-	Result *statsJSON `json:"result,omitempty"` // only when completed
-	Error  string     `json:"error,omitempty"`  // only when failed / canceled
+	Result *statsJSON `json:"result,omitempty"`
+	Error  string     `json:"error,omitempty"`
 }
 
 type errorJSON struct {
@@ -88,12 +74,11 @@ func toJSON(t task.Task, withText bool) taskJSON {
 	return out
 }
 
-// createTask: decode JSON -> validate -> create -> submit to the pool ->
-// 202 Accepted with the id and current status. It never waits for processing.
+// json -> validate -> Add -> 202 right away (doesn't wait for processing)
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields() // {"txt": "..."} is a client mistake, say so
+	dec.DisallowUnknownFields() // {"txt": ...} -> 400
 
 	var req createRequest
 	if err := dec.Decode(&req); err != nil {
@@ -105,7 +90,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "malformed JSON: "+err.Error())
 		return
 	}
-	if dec.Decode(&struct{}{}) != io.EOF { // only one JSON object is allowed
+	if dec.Decode(&struct{}{}) != io.EOF { // only one json object
 		writeError(w, http.StatusBadRequest, "malformed JSON: unexpected data after the object")
 		return
 	}
@@ -114,9 +99,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// r.Context() is passed only so a request that is already canceled does
-	// not create a task. The task itself runs under the pool's own context:
-	// a client disconnecting after 202 does NOT cancel accepted work.
+	// request ctx only stops creating; after 202 the task runs on the pool's ctx
 	t, err := s.pool.Add(r.Context(), *req.Text)
 	switch {
 	case err == nil:
@@ -130,13 +113,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, task.ErrPoolClosed):
 		writeError(w, http.StatusServiceUnavailable, "server is shutting down, not accepting tasks")
 	case r.Context().Err() != nil:
-		// The client is gone; nobody will read a response.
+		// client left, nobody to answer
 	default:
 		writeError(w, http.StatusInternalServerError, "internal error")
 	}
 }
 
-// getTask returns the task's current state, and the result when completed.
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil || id < 1 {
@@ -155,10 +137,9 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, toJSON(t, true))
 }
 
-// listTasks returns every task, ordered by id.
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	tasks := s.m.List()
-	out := make([]taskJSON, 0, len(tasks)) // [] not null when empty
+	out := make([]taskJSON, 0, len(tasks)) // so empty = [] not null
 	for _, t := range tasks {
 		out = append(out, toJSON(t, false))
 	}
@@ -168,7 +149,7 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v) // the client may be gone; nothing useful to do with the error
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

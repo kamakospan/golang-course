@@ -1,13 +1,5 @@
-// Command golang-sis is an in-memory text-analysis task processor with an
-// HTTP API (SIS project, Checkpoint 3).
-//
-// Startup:  Manager -> worker Pool -> HTTP server.
-// Shutdown (Ctrl+C / SIGTERM), all under ONE deadline (-shutdown-timeout):
-//  1. http.Server.Shutdown: stop accepting connections, finish in-flight requests;
-//  2. Pool.Shutdown: reject new submissions, finish accepted tasks, stop workers.
-//
-// If the deadline expires, the remaining tasks are canceled and the timeout
-// is reported; the program still exits.
+// start: manager -> pool -> http server
+// ctrl+c: stop http server, then pool, both under one timeout
 package main
 
 import (
@@ -49,10 +41,10 @@ func run(addr string, cfg task.Config, shutdownTimeout time.Duration) error {
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           logRequests(httpapi.New(m, pool).Handler()),
-		ReadHeaderTimeout: 5 * time.Second, // a client cannot hold a connection open forever
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	// ctx is canceled on Ctrl+C (SIGINT) or SIGTERM (e.g. docker stop).
+	// ctx gets canceled on ctrl+c / SIGTERM
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -60,7 +52,7 @@ func run(addr string, cfg task.Config, shutdownTimeout time.Duration) error {
 	go func() {
 		log.Printf("listening on %s (workers=%d queue=%d task-timeout=%v)",
 			addr, cfg.Workers, cfg.QueueCapacity, cfg.TaskTimeout)
-		// ListenAndServe returns ErrServerClosed after Shutdown: that is normal.
+		// ErrServerClosed after Shutdown is normal
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}
@@ -70,18 +62,16 @@ func run(addr string, cfg task.Config, shutdownTimeout time.Duration) error {
 	select {
 	case <-ctx.Done():
 		log.Print("shutdown signal received")
-	case err := <-serverErr:
-		// Could not start (e.g. port busy): stop the workers and exit.
+	case err := <-serverErr: // e.g. port busy
 		_ = pool.Shutdown(context.Background())
 		return err
 	}
-	stop() // a second Ctrl+C now kills the program immediately
+	stop() // second ctrl+c kills it immediately
 
 	return shutdown(srv, pool, shutdownTimeout)
 }
 
-// shutdown stops the HTTP server first (no new requests can reach the pool),
-// then the pool, both within one deadline.
+// http first (no new requests), then pool
 func shutdown(srv *http.Server, pool *task.Pool, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -92,7 +82,7 @@ func shutdown(srv *http.Server, pool *task.Pool, timeout time.Duration) error {
 	}
 	log.Print("http server stopped, waiting for workers")
 	if err := pool.Shutdown(ctx); err != nil {
-		errs = append(errs, err) // deadline expired: unfinished tasks were canceled
+		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -101,7 +91,7 @@ func shutdown(srv *http.Server, pool *task.Pool, timeout time.Duration) error {
 	return nil
 }
 
-// logRequests is a small middleware: it logs method, path, status and time.
+// middleware: logs method, path, status, time
 func logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -111,7 +101,7 @@ func logRequests(next http.Handler) http.Handler {
 	})
 }
 
-// statusRecorder remembers the status code a handler wrote.
+// catches WriteHeader so we know the status code for the log
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
